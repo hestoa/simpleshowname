@@ -1,0 +1,9 @@
+<root>
+	<styles>
+		<include src="file://{resources}/styles/custom_game/showname/showname.css" />
+	</styles>
+
+	<Panel class="SNRoot" hittest="false">
+		<Label id="sn_label" class="SNLabel" text="{s:sn_text}" hittest="false" />
+	</Panel>
+</root>

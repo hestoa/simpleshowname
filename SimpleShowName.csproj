@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>SimpleShowName</AssemblyName>
+    <RootNamespace>SimpleShowName</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <ModSharpVersion>2.1.228</ModSharpVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="ModSharp.Sharp.Shared" Version="$(ModSharpVersion)" PrivateAssets="all" />
+    <PackageReference Include="ModSharp.Sharp.Modules.ClientPreferences.Shared" Version="$(ModSharpVersion)" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="shared\SimpleShowName.Shared.csproj" Private="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Remove="shared/**;hud/**" />
+    <None Remove="shared/**;hud/**" />
+  </ItemGroup>
+
+</Project>
