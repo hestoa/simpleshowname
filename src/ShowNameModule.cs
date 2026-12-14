@@ -22,17 +22,20 @@ public sealed class ShowNameModule : IModSharpModule, IGameListener, IClientList
     private const string ClassShow     = "Show";
     private const string ClassHuman    = "Human";
     private const string ClassZombie   = "Zombie";
-    private const string CookieOff     = "showname.off";
+    private const string CookieMode    = "showname.off";
     private const float  MaxDistance   = 4096f;
     private const double Interval      = 0.1;
     private const float  AimRadius     = 32f;
     private const float  AimHalfHeight = 48f;
     private const int    MaxLosChecks  = 3;
     private const long   LingerMs      = 0;
+    private const long   ErrorLogMs    = 60000;
 
     private static readonly string[] Commands = ["showname", "sn"];
 
     private enum Side { None, Human, Zombie }
+
+    private enum Mode { Always, Off, Hold }
 
     private struct View
     {
@@ -58,17 +61,22 @@ public sealed class ShowNameModule : IModSharpModule, IGameListener, IClientList
 
     private readonly View[]                  _views      = new View[128];
     private readonly bool[]                  _hidden     = new bool[128];
-    private readonly HashSet<ulong>          _disabled   = [];
+    private readonly Dictionary<ulong, Mode> _modes      = [];
+    private readonly HashSet<ulong>          _unsaved    = [];
+    private readonly Dictionary<int, bool>   _blocks     = [];
     private readonly List<ShowNameFormatter> _formatters = [];
     private readonly List<Candidate>         _alive      = [];
     private readonly List<Candidate>         _matches    = [];
+    private readonly Func<IBaseEntity, bool> _filter;
 
     private IModSharpModuleInterface<IClientPreference>? _cookies;
     private IDisposable?                                 _cookieListener;
 
     private ICustomHudLayout? _layout;
+    private Camera            _camera;
     private Guid              _timer;
     private bool              _warned;
+    private long              _nextError;
 
     public ShowNameModule(ISharedSystem sharedSystem, string dllPath, string sharpPath, Version version, IConfiguration coreConfiguration, bool hotReload)
     {
@@ -80,6 +88,7 @@ public sealed class ShowNameModule : IModSharpModule, IGameListener, IClientList
         _traces   = sharedSystem.GetPhysicsQueryManager();
         _logger   = sharedSystem.GetLoggerFactory().CreateLogger<ShowNameModule>();
         _api      = new ShowNameApi(this);
+        _filter   = ShouldHit;
     }
 
     public string DisplayName   => "SimpleShowName";
@@ -106,7 +115,7 @@ public sealed class ShowNameModule : IModSharpModule, IGameListener, IClientList
     public void PostInit()
     {
         _shared.GetSharpModuleManager().RegisterSharpModuleInterface<IShowNameApi>(this, IShowNameApi.Identity, _api);
-        _timer = _modSharp.PushTimer(Think, Interval, GameTimerFlags.Repeatable);
+        _timer = _modSharp.PushTimer(Update, Interval, GameTimerFlags.Repeatable);
     }
 
     public void Shutdown()
@@ -150,40 +159,73 @@ public sealed class ShowNameModule : IModSharpModule, IGameListener, IClientList
     {
         Hide(client.Slot, true);
         _hidden[client.Slot.AsPrimitive()] = false;
+
+        if (GetCookies(client) is not null)
+        {
+            _unsaved.Remove(client.SteamId.AsPrimitive());
+        }
     }
 
     private ECommandAction OnToggleCommand(IGameClient client, StringCommand command)
     {
-        var enable = !IsEnabled(client);
-        SetEnabled(client, enable);
-        client.Print(HudPrintChannel.Chat, enable ? " [ShowName] 쇼네임 켜짐" : " [ShowName] 쇼네임 꺼짐");
+        var mode = GetMode(client) switch
+        {
+            Mode.Always => Mode.Hold,
+            Mode.Hold   => Mode.Off,
+            _           => Mode.Always,
+        };
+
+        SetMode(client, mode);
+
+        var text = mode switch
+        {
+            Mode.Always => "쇼네임 켜짐 (항상 표시)",
+            Mode.Hold   => "쇼네임 켜짐 (F키를 누르고 있을 때만 표시)",
+            _           => "쇼네임 꺼짐",
+        };
+
+        client.Print(HudPrintChannel.Chat, $" [ShowName] {text}");
 
         return ECommandAction.Stopped;
     }
 
-    internal bool IsEnabled(IGameClient client) => !_disabled.Contains(client.SteamId.AsPrimitive());
+    private Mode GetMode(IGameClient client) => _modes.GetValueOrDefault(client.SteamId.AsPrimitive(), Mode.Always);
 
-    internal void SetEnabled(IGameClient client, bool enabled)
+    private void SetMode(IGameClient client, Mode mode)
     {
-        var id      = client.SteamId.AsPrimitive();
-        var changed = enabled ? _disabled.Remove(id) : _disabled.Add(id);
+        var before = GetMode(client);
 
-        if (!changed)
+        if (before == mode)
         {
             return;
         }
 
-        if (!enabled)
+        var id = client.SteamId.AsPrimitive();
+
+        _modes[id] = mode;
+        _unsaved.Add(id);
+
+        if (mode != Mode.Always)
         {
             Hide(client.Slot, false);
         }
 
-        if (_cookies?.Instance is { } cp && cp.IsLoaded(client.SteamId))
-        {
-            cp.SetCookie(client.SteamId, CookieOff, enabled ? 0L : 1L);
-        }
+        GetCookies(client)?.SetCookie(client.SteamId, CookieMode, (long)mode);
 
-        _api.RaiseEnabledChanged(client, enabled);
+        if ((before == Mode.Off) != (mode == Mode.Off))
+        {
+            _api.RaiseEnabledChanged(client, mode != Mode.Off);
+        }
+    }
+
+    internal bool IsEnabled(IGameClient client) => GetMode(client) != Mode.Off;
+
+    internal void SetEnabled(IGameClient client, bool enabled)
+    {
+        if (enabled != IsEnabled(client))
+        {
+            SetMode(client, enabled ? Mode.Always : Mode.Off);
+        }
     }
 
     internal bool IsHidden(PlayerSlot target) => _hidden[target.AsPrimitive()];
@@ -225,20 +267,36 @@ public sealed class ShowNameModule : IModSharpModule, IGameListener, IClientList
 
     private void LoadCookie(IGameClient client)
     {
-        if (_cookies?.Instance is not { } cp || !cp.IsLoaded(client.SteamId))
+        if (GetCookies(client) is not { } cp)
         {
             return;
         }
 
-        if (cp.GetCookie(client.SteamId, CookieOff)?.GetNumber() is > 0)
+        var id     = client.SteamId.AsPrimitive();
+        var cookie = cp.GetCookie(client.SteamId, CookieMode);
+        var stored = (cookie is { Type: CookieValueType.Number } ? cookie.GetNumber() : 0) switch
         {
-            _disabled.Add(client.SteamId.AsPrimitive());
+            1 => Mode.Off,
+            2 => Mode.Hold,
+            _ => Mode.Always,
+        };
+
+        if (!_unsaved.Contains(id))
+        {
+            _modes[id] = stored;
+
+            return;
         }
-        else
+
+        var mode = GetMode(client);
+
+        if (mode != stored)
         {
-            _disabled.Remove(client.SteamId.AsPrimitive());
+            cp.SetCookie(client.SteamId, CookieMode, (long)mode);
         }
     }
+
+    private IClientPreference? GetCookies(IGameClient client) => !client.IsFakeClient && client.SteamId.IsValidUserId() && _cookies?.Instance is { } cp && cp.IsLoaded(client.SteamId) ? cp : null;
 
     private ICustomHudLayout? Layout()
     {
@@ -259,9 +317,28 @@ public sealed class ShowNameModule : IModSharpModule, IGameListener, IClientList
         return _layout;
     }
 
+    private void Update()
+    {
+        try
+        {
+            Think();
+        }
+        catch (Exception e)
+        {
+            var now = Environment.TickCount64;
+
+            if (now >= _nextError)
+            {
+                _nextError = now + ErrorLogMs;
+                _logger.LogError(e, "ShowName update failed");
+            }
+        }
+    }
+
     private void Think()
     {
         _alive.Clear();
+        _blocks.Clear();
 
         foreach (var client in _clients.GetGameClients(true))
         {
@@ -292,7 +369,7 @@ public sealed class ShowNameModule : IModSharpModule, IGameListener, IClientList
             var        controller = client.GetPlayerController();
             Candidate? target     = null;
 
-            if (controller is not null && IsEnabled(client) && GetCamera(controller) is { } camera)
+            if (controller is not null && IsActive(client, controller) && GetCamera(controller) is { } camera)
             {
                 target = FindTarget(camera);
 
@@ -369,6 +446,23 @@ public sealed class ShowNameModule : IModSharpModule, IGameListener, IClientList
         return text;
     }
 
+    private bool IsActive(IGameClient client, IPlayerController controller)
+    {
+        return GetMode(client) switch
+        {
+            Mode.Always => true,
+            Mode.Hold   => IsHoldingKey(controller),
+            _           => false,
+        };
+    }
+
+    private static bool IsHoldingKey(IPlayerController controller)
+    {
+        var service = controller.GetPlayerPawn() is { IsAlive: true } pawn ? pawn.GetMovementService() : controller.GetObserverPawn()?.GetMovementService();
+
+        return service is not null && service.KeyButtons.HasFlag(UserCommandButtons.LookAtWeapon);
+    }
+
     private Camera? GetCamera(IPlayerController controller)
     {
         if (controller.GetPlayerPawn() is { IsAlive: true } pawn)
@@ -392,7 +486,7 @@ public sealed class ShowNameModule : IModSharpModule, IGameListener, IClientList
         };
     }
 
-    private static bool IsIgnored(Camera camera, IPlayerPawn pawn) => pawn.Index == camera.Ignore1.Index || (camera.Ignore2 is { } other && pawn.Index == other.Index);
+    private static bool IsIgnored(Camera camera, IBaseEntity entity) => entity.Index == camera.Ignore1.Index || (camera.Ignore2 is { } other && entity.Index == other.Index);
 
     private Candidate? FindAlive(int slot, Camera camera)
     {
@@ -473,7 +567,57 @@ public sealed class ShowNameModule : IModSharpModule, IGameListener, IClientList
     }
 
     private TraceResult Trace(Vector start, Vector end, Camera camera)
-        => _traces.TraceLine(start, end, UsefulInteractionLayers.FireBullets, CollisionGroupType.Default, TraceQueryFlag.All, InteractionLayers.None, camera.Ignore1, camera.Ignore2);
+    {
+        _camera = camera;
+
+        return _traces.TraceLineFilter(start, end, UsefulInteractionLayers.FireBullets, CollisionGroupType.Default, TraceQueryFlag.All, InteractionLayers.None, _filter);
+    }
+
+    private bool ShouldHit(IBaseEntity entity)
+    {
+        if (IsIgnored(_camera, entity))
+        {
+            return false;
+        }
+
+        var index = entity.Index.AsPrimitive();
+
+        if (!_blocks.TryGetValue(index, out var blocks))
+        {
+            blocks         = IsBlocking(entity);
+            _blocks[index] = blocks;
+        }
+
+        return blocks;
+    }
+
+    private static bool IsBlocking(IBaseEntity entity)
+    {
+        if (entity.Index.AsPrimitive() == 0)
+        {
+            return true;
+        }
+
+        if (entity.AsPlayerPawn() is { } pawn)
+        {
+            return pawn.IsAlive;
+        }
+
+        if (entity.IsPlayerPawn || entity.IsWeapon || entity.Classname == "point_worldtext")
+        {
+            return false;
+        }
+
+        for (var node = entity.GetBodyComponent().GetSceneNode()?.GetParent(); node is not null; node = node.GetParent())
+        {
+            if (node.GetOwner() is { } owner && (owner.IsPlayerPawn || owner.IsWeapon))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
 
     private void Show(ICustomHudLayout layout, PlayerSlot slot, string text, Side side)
     {
