@@ -603,7 +603,7 @@ public sealed class ShowNameModule : IModSharpModule, IGameListener, IClientList
             return pawn.IsAlive;
         }
 
-        if (entity.IsPlayerPawn || entity.IsWeapon || entity.Classname == "point_worldtext")
+        if (entity.IsPlayerPawn || entity.IsWeapon)
         {
             return false;
         }
